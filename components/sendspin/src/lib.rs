@@ -12,7 +12,7 @@ use sendspin::ProtocolClientBuilder;
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{future::Future, pin::Pin, str};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::Sender;
@@ -41,6 +41,61 @@ enum PlayerCommand {
     SetVolume(u8),
     /// Mute or unmute the player
     SetMute(bool),
+}
+
+/// Whether the output keeps running after this stream error.
+///
+/// `SyncedPlayer` only exposes the error text, so this matches the messages
+/// cpal uses for `ErrorKind::Xrun` and `ErrorKind::DeviceChanged`.
+fn is_transient_stream_error(err: &str) -> bool {
+    let err = err.to_lowercase();
+    err == cpal::ErrorKind::Xrun.to_string().to_lowercase()
+        || err.contains("device changed")
+        || err.contains("route changed")
+        || err.contains("does not support suspend/resume")
+}
+
+/// Decides when stream errors warrant recreating the audio output.
+#[derive(Default)]
+struct StreamErrorTracker {
+    transient_count: u32,
+    window_start: Option<Instant>,
+}
+
+impl StreamErrorTracker {
+    /// A lone underrun/overrun is common (cpal/ALSA usually recover on their
+    /// own) and not worth an audible stream teardown for. Only self-heal once
+    /// such errors repeat within a short window, which is a sign the stream
+    /// is actually stuck rather than hiccuping.
+    const TRANSIENT_THRESHOLD: u32 = 3;
+    const TRANSIENT_WINDOW: Duration = Duration::from_secs(30);
+
+    /// Record an error and return whether the output must be recreated.
+    ///
+    /// Anything but a transient error does so right away: cpal reports a lost
+    /// device or audio server only once and the stream stays silent after it.
+    fn needs_recreate(&mut self, err: &str, now: Instant) -> bool {
+        if !is_transient_stream_error(err) {
+            return true;
+        }
+        match self.window_start {
+            Some(start) if now.duration_since(start) <= Self::TRANSIENT_WINDOW => {
+                self.transient_count += 1;
+            }
+            _ => {
+                self.window_start = Some(now);
+                self.transient_count = 1;
+            }
+        }
+        warn!(
+            "Audio stream error ({}/{} in {:?}): {}",
+            self.transient_count,
+            Self::TRANSIENT_THRESHOLD,
+            Self::TRANSIENT_WINDOW,
+            err
+        );
+        self.transient_count >= Self::TRANSIENT_THRESHOLD
+    }
 }
 
 /// Enumerate the available audio hosts and pick the output device to use.
@@ -193,12 +248,6 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
 
     // Spawn a dedicated thread for audio playback (SyncedPlayer is not Send)
     std::thread::spawn(move || {
-        // A lone underrun/overrun is common (cpal/ALSA usually recover on
-        // their own) and not worth an audible stream teardown for. Only
-        // self-heal once errors repeat within a short window, which is a
-        // sign the stream is actually stuck rather than hiccuping.
-        const ERROR_THRESHOLD: u32 = 3;
-        const ERROR_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
         // Throttle for both the initial `Init` failure and self-heal
         // recreation attempts, so a persistently unavailable device (e.g.
         // "device busy") doesn't spin the poll loop retrying every tick.
@@ -216,8 +265,12 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
         // recreated (on initial failure or self-heal) without waiting for a
         // fresh `Init` from the connection loop.
         let mut last_init: Option<(AudioFormat, ClockSyncRef)> = None;
-        let mut stream_error_count: u32 = 0;
-        let mut stream_error_window_start: Option<std::time::Instant> = None;
+        let mut stream_errors = StreamErrorTracker::default();
+        // When the current player was created, to throttle recreation if a
+        // backend accepts the stream but fails it again right away.
+        let mut created_at: Option<Instant> = None;
+        // Whether dropped audio was already logged for the current outage.
+        let mut drop_reported = false;
         let mut next_recreate_attempt: Option<std::time::Instant> = None;
         // Whether a `playing: false` was sent for the current outage, so a
         // successful recreate knows to send the matching `playing: true`.
@@ -256,16 +309,18 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
                     // the block below (re)creates it uniformly.
                     synced_player = None;
                     last_init = Some((fmt, clock_sync));
-                    stream_error_count = 0;
-                    stream_error_window_start = None;
+                    stream_errors = StreamErrorTracker::default();
                     next_recreate_attempt = None;
                     unavailable_reported = false;
+                    drop_reported = false;
                 }
                 Ok(PlayerCommand::Enqueue(buffer)) => {
                     if let Some(ref player) = synced_player {
                         player.enqueue(buffer);
-                    } else {
-                        log::warn!("Player not initialized yet, dropping audio buffer");
+                    } else if !drop_reported {
+                        // Once per outage: chunks arrive many times a second.
+                        drop_reported = true;
+                        warn!("Audio output not available, dropping audio until it is");
                     }
                 }
                 Ok(PlayerCommand::Clear) => {
@@ -285,10 +340,10 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
                         debug!("Audio output stopped, device released");
                     }
                     last_init = None;
-                    stream_error_count = 0;
-                    stream_error_window_start = None;
+                    stream_errors = StreamErrorTracker::default();
                     next_recreate_attempt = None;
                     unavailable_reported = false;
+                    drop_reported = false;
                 }
                 Ok(PlayerCommand::SetVolume(vol)) => {
                     current_volume = vol;
@@ -306,31 +361,17 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
 
-            // Count fatal stream errors reported since the last poll and
-            // self-heal once they repeat within ERROR_WINDOW.
+            // Check for a stream error reported since the last poll and
+            // self-heal if the output is lost or stuck.
             if let Some(player) = &synced_player {
                 if let Some(err) = player.take_error() {
-                    let now = std::time::Instant::now();
-                    let within_window = stream_error_window_start
-                        .map(|start| now.duration_since(start) <= ERROR_WINDOW)
-                        .unwrap_or(false);
-                    stream_error_count = if within_window {
-                        stream_error_count + 1
-                    } else {
-                        stream_error_window_start = Some(now);
-                        1
-                    };
-                    warn!(
-                        "Audio stream error ({}/{} in {:?}): {}",
-                        stream_error_count, ERROR_THRESHOLD, ERROR_WINDOW, err
-                    );
-
-                    if stream_error_count >= ERROR_THRESHOLD {
-                        warn!("Repeated audio stream errors, recreating audio output");
+                    if stream_errors.needs_recreate(&err, Instant::now()) {
+                        warn!("Audio output failed, recreating it: {}", err);
                         synced_player = None;
-                        stream_error_count = 0;
-                        stream_error_window_start = None;
-                        next_recreate_attempt = None; // retry immediately below
+                        stream_errors = StreamErrorTracker::default();
+                        // In the past (retry immediately below) unless the
+                        // player was only just created.
+                        next_recreate_attempt = created_at.map(|at| at + RECREATE_RETRY_BACKOFF);
                         unavailable_reported = true;
                         let _ = thread_changed_tx.send(ChangedMessage::MediaPlayerStateChange {
                             key: thread_media_player_id.clone(),
@@ -355,7 +396,9 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
                             Ok(player) => {
                                 debug!("Synced audio output initialized");
                                 synced_player = Some(player);
+                                created_at = Some(Instant::now());
                                 next_recreate_attempt = None;
+                                drop_reported = false;
                                 if unavailable_reported {
                                     unavailable_reported = false;
                                     let _ = thread_changed_tx.send(
@@ -918,6 +961,42 @@ impl Module for UbiHomePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_lost_backend_recreates_output_on_first_error() {
+        use cpal::{Error, ErrorKind};
+        for err in [
+            Error::with_message(ErrorKind::StreamInvalidated, "PulseAudio disconnected"),
+            Error::with_message(ErrorKind::DeviceNotAvailable, "default device removed"),
+            Error::new(ErrorKind::DeviceNotAvailable),
+            Error::new(ErrorKind::HostUnavailable),
+        ] {
+            assert!(
+                StreamErrorTracker::default().needs_recreate(&err.to_string(), Instant::now()),
+                "{err} should recreate the output"
+            );
+        }
+    }
+
+    #[test]
+    fn test_transient_errors_recreate_output_only_when_repeated() {
+        use cpal::{Error, ErrorKind};
+        let xrun = Error::new(ErrorKind::Xrun).to_string();
+        let changed =
+            Error::with_message(ErrorKind::DeviceChanged, "Default device changed").to_string();
+        let start = Instant::now();
+
+        let mut errors = StreamErrorTracker::default();
+        assert!(!errors.needs_recreate(&xrun, start));
+        assert!(!errors.needs_recreate(&changed, start + Duration::from_secs(1)));
+        assert!(errors.needs_recreate(&xrun, start + Duration::from_secs(2)));
+
+        // Isolated errors never add up.
+        let mut errors = StreamErrorTracker::default();
+        for i in 0..10 {
+            assert!(!errors.needs_recreate(&xrun, start + Duration::from_secs(31 * i)));
+        }
+    }
 
     #[test]
     fn test_media_player_config_parsing() {
