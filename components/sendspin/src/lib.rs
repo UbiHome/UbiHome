@@ -49,26 +49,44 @@ enum PlayerCommand {
 /// Enumeration runs fresh on every call, so devices that connect after
 /// startup (e.g. a Bluetooth speaker) are picked up. When `output_id` is set,
 /// the device with a matching id is selected; otherwise the first host's
-/// default output device is used.
+/// default output device is used. Hosts that fail to enumerate are skipped, as
+/// one broken audio backend must not prevent the others from being used.
 fn resolve_output_device(output_id: Option<&str>) -> Option<Device> {
     let mut selected_device: Option<Device> = None;
     let available_hosts = cpal::available_hosts();
 
     for host_id in available_hosts {
-        let host = cpal::host_from_id(host_id).unwrap();
         debug!("Host: {}", host_id.name());
+        let host = match cpal::host_from_id(host_id) {
+            Ok(host) => host,
+            Err(e) => {
+                warn!("Skipping audio host {}: {}", host_id.name(), e);
+                continue;
+            }
+        };
+
+        // Enumerate before considering the host's default device, so that a
+        // broken host is never selected.
+        let devices = match host.devices() {
+            Ok(devices) => devices,
+            Err(e) => {
+                warn!("Skipping audio host {}: {}", host_id.name(), e);
+                continue;
+            }
+        };
 
         if selected_device.is_none() {
             selected_device = host.default_output_device();
         }
 
-        let devices = host.devices().unwrap();
         debug!("  Devices: ");
         for device in devices {
             let id = device
                 .id() // id()
                 .map_or("Unknown Id".to_string(), |id| id.to_string());
-            let description = device.description().unwrap(); // description
+            let description = device
+                .description() // description
+                .map_or("Unknown description".to_string(), |d| d.to_string());
             debug!("  {id} - {description}");
 
             // Output configs
