@@ -1,22 +1,23 @@
-use base64::prelude::{Engine as _, BASE64_STANDARD};
 use core::panic;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::Device;
 use log::{debug, error, info, trace, warn};
-use sendspin::audio::decode::{Decoder, FlacDecoder, OpusDecoder, PcmDecoder, PcmEndian};
-use sendspin::audio::{AudioBuffer, AudioFormat, Codec, SyncedPlayer, SyncedPlayerConfig};
-use sendspin::protocol::messages::{
-    AudioFormatSpec, ClientState, Message, PlayerCommandType, PlayerState, PlayerV1Support,
+use sendspin::audio::decode::{Decoder, StreamDecoder};
+use sendspin::audio::{
+    AppliedControls, AudioBuffer, AudioFormat, CommitRejected, PlayerEvent, PlayerSession,
+    SyncedPlayer, SyncedPlayerConfig,
 };
+use sendspin::protocol::messages::{AudioFormatSpec, PlayerState, PlayerV1Support};
 use sendspin::sync::ClockSync;
 use sendspin::ProtocolClientBuilder;
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use std::{future::Future, pin::Pin, str};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::Sender;
+use tokio::time::Instant;
 use ubihome_core::internal::sensors::{UbiComponent, UbiMediaPlayer};
 use ubihome_core::state::StateStore;
 use ubihome_core::template_media_player;
@@ -26,23 +27,6 @@ use ubihome_core::{config_template, ChangedMessage, Module, PublishedMessage};
 
 /// Type alias for the clock sync reference
 type ClockSyncRef = Arc<parking_lot::Mutex<ClockSync>>;
-
-/// Commands sent to the audio player thread
-enum PlayerCommand {
-    /// Enqueue an audio buffer for playback
-    Enqueue(AudioBuffer),
-    /// Clear the player buffer (stream continues, e.g. a seek)
-    Clear,
-    /// Tear down the player and release the audio device (stream truly
-    /// ended, e.g. pause/stop or a lost connection)
-    Stop,
-    /// Initialize the player with the given format and clock sync
-    Init(AudioFormat, ClockSyncRef),
-    /// Set the player volume (0-100)
-    SetVolume(u8),
-    /// Mute or unmute the player
-    SetMute(bool),
-}
 
 /// Enumerate the available audio hosts and pick the output device to use.
 ///
@@ -125,6 +109,14 @@ pub struct SendspinConfig {
     pub buffer_size: Option<u32>,
     /// Milliseconds of audio to pre-buffer before starting playback. Default: 500.
     pub start_buffer_ms: Option<u64>,
+    /// How long to wait between attempts to open the audio output while it is
+    /// unavailable (e.g. the audio server restarts). Default: 5s.
+    #[serde(
+        default,
+        deserialize_with = "duration_str::deserialize_option_duration"
+    )]
+    #[garde(custom(validate_not_zero))]
+    pub output_retry_interval: Option<Duration>,
     /// Audio codecs offered to the server, most preferred first. The server
     /// streams the first one it can encode. `pcm` is always appended as a
     /// fallback. Default: [flac, opus, pcm].
@@ -150,6 +142,15 @@ impl SendspinCodec {
         }
     }
 }
+
+fn validate_not_zero<C>(duration: &Option<Duration>, _context: &C) -> garde::Result {
+    if *duration == Some(Duration::ZERO) {
+        return Err(garde::Error::new("must be longer than 0s"));
+    }
+    Ok(())
+}
+
+const DEFAULT_OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Default codec preference: lossless FLAC, then low-bandwidth Opus, then raw PCM.
 const DEFAULT_CODECS: [SendspinCodec; 3] =
@@ -216,6 +217,7 @@ struct PlayerRuntimeConfig {
     sample_rate: u32,
     buffer_size: Option<u32>,
     start_buffer_ms: u64,
+    output_retry_interval: Duration,
     codecs: Vec<SendspinCodec>,
     server: String,
 }
@@ -243,156 +245,261 @@ fn supported_formats(
         .collect()
 }
 
+/// The opened audio device of a player, and what is needed to (re)open it.
+struct Output<'a> {
+    cfg: &'a PlayerRuntimeConfig,
+    clock_sync: ClockSyncRef,
+    player: Option<SyncedPlayer>,
+    last_attempt: Option<Instant>,
+}
+
+impl Output<'_> {
+    /// Opens the audio device and connects it to the session.
+    ///
+    /// The device is resolved on every call, so devices that appeared after
+    /// startup (e.g. Bluetooth) are used.
+    async fn open(&mut self, session: &mut PlayerSession, format: &AudioFormat) {
+        // Release the previous device first, it may be exclusive.
+        self.close(session).await;
+        self.last_attempt = Some(Instant::now());
+
+        let output_id = self.cfg.output_id.clone();
+        let buffer_size = self.cfg.buffer_size;
+        let format = format.clone();
+        let clock_sync = Arc::clone(&self.clock_sync);
+        let controls = session.controls().borrow().clone();
+        // Talking to the audio server blocks.
+        let result = tokio::task::spawn_blocking(move || {
+            let device = resolve_output_device(output_id.as_deref());
+            match &device {
+                Some(d) => info!(
+                    "Using device: {}",
+                    d.id().map_or("Unknown Id".to_string(), |id| id.to_string())
+                ),
+                None => info!("No output device resolved; falling back to system default"),
+            }
+            let config = SyncedPlayerConfig {
+                device,
+                volume: controls.volume,
+                muted: controls.muted,
+                buffer_size,
+            };
+            SyncedPlayer::new(format, clock_sync, config).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let error = match result {
+            Ok(player) => match session.install(player.control()) {
+                Ok(()) => {
+                    debug!("Synced audio output initialized");
+                    self.player = Some(player);
+                    return;
+                }
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e,
+        };
+        error!(
+            "Failed to open audio output, retrying in {:?}: {}",
+            self.cfg.output_retry_interval, error
+        );
+    }
+
+    /// Releases the audio device, so that an idle player does not block it.
+    async fn close(&mut self, session: &mut PlayerSession) {
+        if let Some(player) = self.player.take() {
+            // Fails if the output is already lost, which is why it is closed.
+            let _ = session.release_output();
+            let _ = tokio::task::spawn_blocking(move || drop(player)).await;
+            debug!("Audio output stopped, device released");
+        }
+    }
+
+    /// When to try opening the device again: immediately if it worked for a
+    /// while, otherwise once the retry interval has passed.
+    fn next_attempt(&self) -> Instant {
+        self.last_attempt
+            .map_or_else(Instant::now, |at| at + self.cfg.output_retry_interval)
+    }
+}
+
+/// Plays the streams of one server connection until it is closed.
+async fn play(
+    session: &mut PlayerSession,
+    clock_sync: ClockSyncRef,
+    cfg: &PlayerRuntimeConfig,
+    changed_tx: &Sender<ChangedMessage>,
+) {
+    let mut output = Output {
+        cfg,
+        clock_sync,
+        player: None,
+        last_attempt: None,
+    };
+    // Set while a stream is active.
+    let mut decoder: Option<StreamDecoder> = None;
+    let mut reported_playing = false;
+    let mut controls = session.controls();
+    let mut reported_controls = controls.borrow_and_update().clone();
+
+    loop {
+        let retry_at = output.next_attempt();
+        let retry_output = decoder.is_some() && output.player.is_none();
+
+        tokio::select! {
+            event = session.recv() => match event {
+                Some(PlayerEvent::Start(config)) => {
+                    debug!(
+                        "Stream starting: codec='{}' {}Hz {}ch {}bit",
+                        config.codec, config.sample_rate, config.channels, config.bit_depth
+                    );
+                    match StreamDecoder::new(&config) {
+                        Ok(new_decoder) => {
+                            // Keep the device open if the new stream fits it.
+                            let reusable = output.player.as_ref().is_some_and(|player| {
+                                player.format().sample_rate == config.sample_rate
+                                    && player.format().channels == config.channels
+                            });
+                            if !reusable {
+                                output.open(session, new_decoder.format()).await;
+                            }
+                            decoder = Some(new_decoder);
+                        }
+                        Err(e) => {
+                            error!("Unsupported stream: {}", e);
+                            decoder = None;
+                            output.close(session).await;
+                        }
+                    }
+                }
+                Some(PlayerEvent::Audio(work)) => {
+                    if let (Some(decoder), Some(_)) = (&decoder, &output.player) {
+                        match decoder.decode(work.data()) {
+                            Ok(samples) => {
+                                let buffer = AudioBuffer {
+                                    timestamp: work.timestamp(),
+                                    samples,
+                                    format: decoder.format().clone(),
+                                };
+                                match work.commit(buffer) {
+                                    // Obsolete: superseded by a seek or stop.
+                                    // Output: reported as `OutputLost` next.
+                                    Ok(())
+                                    | Err(CommitRejected::Obsolete | CommitRejected::Output(_)) => {}
+                                    Err(e) => error!("Audio rejected: {}", e),
+                                }
+                            }
+                            Err(e) => error!("Decode error: {}", e),
+                        }
+                    }
+                }
+                Some(PlayerEvent::Clear) => debug!("Stream cleared"),
+                Some(PlayerEvent::End) => {
+                    debug!("Stream ended");
+                    decoder = None;
+                    output.close(session).await;
+                }
+                Some(PlayerEvent::OutputLost(e)) => {
+                    warn!("Audio output lost: {}", e);
+                    output.close(session).await;
+                }
+                None => break,
+            },
+            _ = tokio::time::sleep_until(retry_at), if retry_output => {
+                if let Some(decoder) = &decoder {
+                    output.open(session, decoder.format()).await;
+                }
+            }
+            Ok(()) = controls.changed() => {
+                let AppliedControls { volume, muted, .. } = controls.borrow_and_update().clone();
+                if volume != reported_controls.volume {
+                    info!("Setting player volume to {}", volume);
+                    report(cfg, changed_tx, None, Some(volume), None);
+                }
+                if muted != reported_controls.muted {
+                    info!("Setting player mute to {}", muted);
+                    report(cfg, changed_tx, None, None, Some(muted));
+                }
+                reported_controls.volume = volume;
+                reported_controls.muted = muted;
+            }
+        }
+
+        // Only report playback that can actually be heard.
+        let playing = decoder.is_some() && output.player.is_some();
+        if playing != reported_playing {
+            reported_playing = playing;
+            report(cfg, changed_tx, Some(playing), None, None);
+        }
+    }
+    output.close(session).await;
+}
+
+/// Reports a state change of the media player to the rest of UbiHome.
+fn report(
+    cfg: &PlayerRuntimeConfig,
+    changed_tx: &Sender<ChangedMessage>,
+    playing: Option<bool>,
+    volume: Option<u8>,
+    muted: Option<bool>,
+) {
+    let _ = changed_tx.send(ChangedMessage::MediaPlayerStateChange {
+        key: cfg.media_player_id.clone(),
+        playing,
+        volume: volume.map(f32::from),
+        muted,
+    });
+}
+
 /// Runs a single Sendspin player: connects to `cfg.server`, decodes audio and
 /// plays it back, reconnecting with backoff until the module is torn down.
 /// Never returns under normal operation; one of these runs per `media_player`
 /// entry, all sharing the same `server`/`bit_depth`/`sample_rate`/`buffer_size`.
 async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>) {
-    let PlayerRuntimeConfig {
-        media_player_id,
-        name,
-        id,
-        output_id,
-        volume,
-        muted,
-        bit_depth,
-        sample_rate,
-        buffer_size,
-        start_buffer_ms,
-        codecs,
-        server,
-    } = cfg;
-
     // Enumerate devices once at startup so users can discover output ids from
     // the `Devices:` log lines. Only when debug logging is enabled, since the
-    // authoritative selection happens per playback below.
+    // authoritative selection happens per playback.
     if log::log_enabled!(log::Level::Debug) {
-        resolve_output_device(output_id.as_deref());
+        let output_id = cfg.output_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            resolve_output_device(output_id.as_deref());
+        })
+        .await;
     }
 
     info!(
         "Player config: codecs=[{}], start_buffer={}ms",
-        codecs
+        cfg.codecs
             .iter()
             .map(|c| c.as_str())
             .collect::<Vec<_>>()
             .join(", "),
-        start_buffer_ms
+        cfg.start_buffer_ms
     );
-
-    // Create a channel for sending commands to the audio player thread.
-    // The player thread outlives individual server connections, so it is
-    // created once, before the reconnect loop.
-    let (player_tx, player_rx) = std::sync::mpsc::channel::<PlayerCommand>();
-
-    // Spawn a dedicated thread for audio playback (SyncedPlayer is not Send)
-    std::thread::spawn(move || {
-        let mut synced_player: Option<SyncedPlayer> = None;
-        // Volume/mute are software-controlled and can be changed before a
-        // stream ever starts, so the desired values are tracked here and
-        // applied whenever the player is (re-)initialized, rather than only
-        // being accepted once a player already exists.
-        let mut current_volume = volume;
-        let mut current_muted = muted;
-
-        while let Ok(cmd) = player_rx.recv() {
-            match cmd {
-                PlayerCommand::Init(fmt, clock_sync) => {
-                    // Re-resolve the output device for each playback so that
-                    // devices connected after startup (e.g. Bluetooth) are used.
-                    let device = resolve_output_device(output_id.as_deref());
-                    match &device {
-                        Some(d) => info!(
-                            "Using device: {}",
-                            d.id().map_or("Unknown Id".to_string(), |id| id.to_string())
-                        ),
-                        None => {
-                            info!("No output device resolved; falling back to system default")
-                        }
-                    }
-                    match SyncedPlayer::new(
-                        fmt,
-                        clock_sync,
-                        SyncedPlayerConfig {
-                            device,
-                            volume: current_volume,
-                            muted: current_muted,
-                            buffer_size,
-                        },
-                    ) {
-                        Ok(player) => {
-                            debug!("Synced audio output initialized");
-                            synced_player = Some(player);
-                        }
-                        Err(e) => {
-                            error!("Failed to create synced output: {}", e);
-                        }
-                    }
-                }
-                PlayerCommand::Enqueue(buffer) => {
-                    if let Some(ref player) = synced_player {
-                        player.enqueue(buffer);
-                    } else {
-                        log::warn!("Player not initialized yet, dropping audio buffer");
-                    }
-                }
-                PlayerCommand::Clear => {
-                    if let Some(ref player) = synced_player {
-                        player.clear();
-                    } else {
-                        log::warn!("Player not initialized yet, cannot clear");
-                    }
-                }
-                PlayerCommand::Stop => {
-                    // Dropping the player releases its cpal stream (and the
-                    // underlying ALSA device). Leaving it alive here left an
-                    // idle exclusive `hw:` device open: it produced periodic
-                    // underrun clicks and made the next Init fail with
-                    // "device busy" since the old stream was never closed.
-                    if synced_player.take().is_some() {
-                        debug!("Audio output stopped, device released");
-                    }
-                }
-                PlayerCommand::SetVolume(vol) => {
-                    current_volume = vol;
-                    if let Some(ref mut player) = synced_player {
-                        player.set_volume(vol);
-                    }
-                }
-                PlayerCommand::SetMute(muted) => {
-                    current_muted = muted;
-                    if let Some(ref mut player) = synced_player {
-                        player.set_mute(muted);
-                    }
-                }
-            }
-        }
-        debug!("Audio player thread exited");
-    });
 
     // Reconnect loop: a Sendspin connection can drop silently (server
     // restart, network blip, idle timeout). Reconnect with exponential
     // backoff instead of exiting the module, which would drop this player
     // until UbiHome is restarted.
-    let initial_backoff = std::time::Duration::from_secs(1);
-    let max_backoff = std::time::Duration::from_secs(600);
+    let initial_backoff = Duration::from_secs(1);
+    let max_backoff = Duration::from_secs(600);
     // A connection must stay up at least this long to be treated as stable.
     // Connections that drop sooner keep escalating the backoff, so a server
     // that accepts the connection and then drops the session immediately is
     // not reconnected roughly once per second.
-    let stable_connection = std::time::Duration::from_secs(10);
+    let stable_connection = Duration::from_secs(10);
     let mut backoff = initial_backoff;
-    // Whether a player has ever been initialized. Used to avoid clearing a
-    // player that does not exist yet (e.g. on the very first connection).
-    let mut player_ever_initialized = false;
+    // Volume and mute set by the server survive a reconnect.
+    let mut volume = cfg.volume;
+    let mut muted = cfg.muted;
 
     loop {
-        info!("Connecting to Sendspin server at {}...", server);
-        let test = ProtocolClientBuilder::builder()
-            .client_id(id.clone())
-            .name(name.clone())
+        info!("Connecting to Sendspin server at {}...", cfg.server);
+        let builder = ProtocolClientBuilder::builder()
+            .client_id(cfg.id.clone())
+            .name(cfg.name.clone())
             .player_v1_support(PlayerV1Support {
-                supported_formats: supported_formats(&codecs, sample_rate, bit_depth),
+                supported_formats: supported_formats(&cfg.codecs, cfg.sample_rate, cfg.bit_depth),
                 buffer_capacity: 50 * 1024 * 1024, // 50 MB
                 supported_commands: vec!["volume".to_string(), "mute".to_string()],
             })
@@ -406,382 +513,35 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
             })
             .build();
 
-        let client = match test.connect(&server).await {
+        let client = match builder.connect(&cfg.server).await {
             Ok(client) => client,
             Err(e) => {
                 error!(
                     "Failed to connect to Sendspin server at {}: {}. Retrying in {:?}",
-                    server, e, backoff
+                    cfg.server, e, backoff
                 );
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(max_backoff);
                 continue;
             }
         };
-        info!("Connected to Sendspin server at {}", server);
-        let connected_at = std::time::Instant::now();
+        info!("Connected to Sendspin server at {}", cfg.server);
+        let connected_at = Instant::now();
 
         let conn = client.split();
-        let mut message_rx = conn.messages;
-        let mut audio_rx = conn.audio;
-        let clock_sync = conn.clock_sync;
-        let sender = conn.sender;
+        // Unused receivers would buffer everything the server sends.
+        drop(conn.messages);
+        drop(conn.artwork);
+        drop(conn.visualizer);
         let _guard = conn.guard;
+        let mut session: PlayerSession = conn.player.attach_empty();
 
-        info!("Waiting for stream to start...");
+        play(&mut session, conn.clock_sync, &cfg, &changed_tx).await;
 
-        // Release any player left over from a previous connection. Skip it
-        // until a player exists, otherwise this warns on every startup.
-        if player_ever_initialized {
-            let _ = player_tx.send(PlayerCommand::Stop);
-        }
-
-        // Message handling variables (reset for each connection)
-        let mut decoder: Option<Box<dyn Decoder + Send>> = None;
-        let mut audio_format: Option<AudioFormat> = None;
-        let mut endian_locked: Option<PcmEndian> = None; // Auto-detect on first chunk
-        let mut buffered_duration_us: u64 = 0; // Track buffered audio duration in microseconds
-        let mut playback_started = false; // Track if we've started playback
-        let mut first_chunk_logged = false; // Track if we've logged the first chunk
-        let mut player_initialized = false; // Track if player has been initialized
-
-        loop {
-            // Process messages and audio chunks concurrently
-            tokio::select! {
-                Some(msg) = message_rx.recv() => {
-                    match msg {
-                        Message::StreamStart(stream_start) => {
-                            if let Some(ref player_config) = stream_start.player {
-                                debug!(
-                                    "Stream starting: codec='{}' {}Hz {}ch {}bit",
-                                    player_config.codec,
-                                    player_config.sample_rate,
-                                    player_config.channels,
-                                    player_config.bit_depth
-                                );
-
-                                // Tear down the previous stream's decoder first so a
-                                // rejected stream/start leaves "no decoder, no format".
-                                decoder = None;
-                                audio_format = None;
-                                endian_locked = None;
-
-                                let codec = match player_config.codec.as_str() {
-                                    "pcm" => Codec::Pcm,
-                                    "opus" => Codec::Opus,
-                                    "flac" => Codec::Flac,
-                                    other => {
-                                        error!("Unsupported codec '{}' - only 'pcm', 'opus' and 'flac' are supported", other);
-                                        continue;
-                                    }
-                                };
-
-                                if player_config.bit_depth != 16 && player_config.bit_depth != 24 {
-                                    error!("Unsupported bit depth {} - only 16 or 24-bit supported", player_config.bit_depth);
-                                    continue;
-                                }
-
-                                // Codec header arrives base64-encoded (for FLAC: the
-                                // fLaC marker plus the STREAMINFO block).
-                                let codec_header: Option<Vec<u8>> = match player_config.codec_header.as_deref() {
-                                    Some(b64) => match BASE64_STANDARD.decode(b64) {
-                                        Ok(header) => Some(header),
-                                        Err(e) => {
-                                            error!("Invalid base64 codec header: {}", e);
-                                            continue;
-                                        }
-                                    },
-                                    None => None,
-                                };
-
-                                decoder = match codec {
-                                    // PCM decoder is created on the first chunk, after
-                                    // endianness is locked in.
-                                    Codec::Pcm => None,
-                                    Codec::Opus => match OpusDecoder::new(player_config.sample_rate, player_config.channels) {
-                                        Ok(opus) => Some(Box::new(opus)),
-                                        Err(e) => {
-                                            error!("Invalid Opus stream format: {}", e);
-                                            continue;
-                                        }
-                                    },
-                                    Codec::Flac => match codec_header.as_deref() {
-                                        Some(header) => match FlacDecoder::with_header(header) {
-                                            Ok(flac) => Some(Box::new(flac)),
-                                            Err(e) => {
-                                                error!("Invalid FLAC codec header: {}", e);
-                                                continue;
-                                            }
-                                        },
-                                        None => Some(Box::new(FlacDecoder::new())),
-                                    },
-                                    Codec::Mp3 => unreachable!(),
-                                };
-
-                                audio_format = Some(AudioFormat {
-                                    codec,
-                                    sample_rate: player_config.sample_rate,
-                                    channels: player_config.channels,
-                                    bit_depth: player_config.bit_depth,
-                                    codec_header,
-                                });
-                                buffered_duration_us = 0; // Reset on new stream
-                                playback_started = false;
-                                first_chunk_logged = false; // Reset for new stream
-                                if codec == Codec::Pcm {
-                                    debug!("Waiting for first audio chunk to auto-detect endianness...");
-                                } else {
-                                    debug!("Decoder ready, waiting for audio chunks...");
-                                }
-
-                                let _ = changed_tx.send(ChangedMessage::MediaPlayerStateChange {
-                                    key: media_player_id.clone(),
-                                    playing: Some(true),
-                                    volume: None,
-                                    muted: None,
-                                });
-                            } else {
-                                debug!("Received stream/start without player config");
-                            }
-                        }
-                        Message::ServerTime(server_time) => {
-                            // Get t4 (client receive time) in Unix microseconds
-                            let t4 = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap()
-                                .as_micros() as i64;
-
-                            // Update clock sync with all four timestamps
-                            let t1 = server_time.client_transmitted;
-                            let t2 = server_time.server_received;
-                            let t3 = server_time.server_transmitted;
-
-                            clock_sync.lock().update(t1, t2, t3, t4);
-
-                            // Log sync quality
-                            let sync = clock_sync.lock();
-                            if let Some(rtt) = sync.rtt_micros() {
-                                let quality = sync.quality();
-                                debug!(
-                                    "Clock sync updated: RTT={:.2}ms, quality={:?}",
-                                    rtt as f64 / 1000.0,
-                                    quality
-                                );
-                            }
-                        }
-                        Message::StreamEnd(stream_end) => {
-                            debug!("Stream ended: {:?}", stream_end.roles);
-                            let _ = player_tx.send(PlayerCommand::Stop);
-                            buffered_duration_us = 0;
-                            playback_started = false;
-                            first_chunk_logged = false;
-                            player_initialized = false;
-
-                            let _ = changed_tx.send(ChangedMessage::MediaPlayerStateChange {
-                                key: media_player_id.clone(),
-                                playing: Some(false),
-                                volume: None,
-                                muted: None,
-                            });
-                        }
-                        Message::StreamClear(stream_clear) => {
-                            debug!("Stream cleared: {:?}", stream_clear.roles);
-                            let _ = player_tx.send(PlayerCommand::Clear);
-                            buffered_duration_us = 0;
-                            playback_started = false;
-                            first_chunk_logged = false;
-                            player_initialized = false;
-
-                            let _ = changed_tx.send(ChangedMessage::MediaPlayerStateChange {
-                                key: media_player_id.clone(),
-                                playing: Some(false),
-                                volume: None,
-                                muted: None,
-                            });
-                        }
-                        Message::ServerCommand(cmd) => {
-                            // Volume/mute are software-controlled (see PlayerCommand::SetVolume/
-                            // SetMute) and don't require a live player, so these are handled
-                            // regardless of `player_initialized`.
-                            match cmd.player {
-                                None => {
-                                    log::warn!("Received server command without player field: {:?}", cmd);
-                                    continue;
-                                }
-                                Some(player) => {
-                                    match player.command {
-                                        PlayerCommandType::Volume => {
-                                            match player.volume {
-                                                None => {
-                                                    log::warn!("Received server command without volume field");
-                                                }
-                                                Some(vol) => {
-                                                    info!("Setting player volume to {}", vol);
-                                                    let _ = player_tx.send(PlayerCommand::SetVolume(vol));
-                                                    let _ = changed_tx.send(ChangedMessage::MediaPlayerStateChange {
-                                                        key: media_player_id.clone(),
-                                                        playing: None,
-                                                        volume: Some(vol as f32),
-                                                        muted: None,
-                                                    });
-                                                    if let Err(e) = sender.send_message(Message::ClientState(
-                                                        ClientState {
-                                                            state: None,
-                                                            player: Some(PlayerState {
-                                                                volume: Some(vol),
-                                                                muted: None,
-                                                                static_delay_ms: None,
-                                                                supported_commands: None,
-                                                                required_lead_time_ms: None,
-                                                                min_buffer_ms: None
-                                                            }),
-                                                        }
-                                                    )).await {
-                                                        warn!("Failed to send volume state to server: {}", e);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        PlayerCommandType::Mute => {
-                                            match player.mute {
-                                                None => {
-                                                    log::warn!("Received server command without muted field");
-                                                }
-                                                Some(mute) => {
-                                                    log::info!("Received mute command: {}", mute);
-                                                    let _ = player_tx.send(PlayerCommand::SetMute(mute));
-                                                    let _ = changed_tx.send(ChangedMessage::MediaPlayerStateChange {
-                                                        key: media_player_id.clone(),
-                                                        playing: None,
-                                                        volume: None,
-                                                        muted: Some(mute),
-                                                    });
-                                                    if let Err(e) = sender.send_message(Message::ClientState(
-                                                        ClientState {
-                                                            state: None,
-                                                            player: Some(PlayerState {
-                                                                volume: None,
-                                                                muted: Some(mute),
-                                                                static_delay_ms: None,
-                                                                supported_commands: None,
-                                                                required_lead_time_ms: None,
-                                                                min_buffer_ms: None
-                                                            }),
-                                                        }
-                                                    )).await {
-                                                        warn!("Failed to send mute state to server: {}", e);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            debug!("Received unsupported server command: {:?}", player.command);
-                                            continue;
-                                        }
-                                    }
-
-                                }
-                            }
-                        }
-                        _ => {
-                            debug!("Received message: {:?}", msg);
-                        }
-                    }
-                }
-                Some(chunk) = audio_rx.recv() => {
-                    // Log first chunk bytes for diagnostics
-                    if !first_chunk_logged {
-                        let preview_len = chunk.data.len().min(32);
-                        let hex_string = chunk.data[..preview_len]
-                            .iter()
-                            .map(|b| format!("{:02X}", b))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        debug!("First {} bytes (hex): {}", preview_len, hex_string);
-                        first_chunk_logged = true;
-                    }
-
-                    if let Some(fmt) = audio_format.as_ref().filter(|f| f.codec == Codec::Pcm) {
-                        // Frame sanity check (raw PCM only)
-                        let bytes_per_sample = match fmt.bit_depth {
-                            16 => 2,
-                            24 => 3,
-                            _ => {
-                                error!("Unsupported bit depth: {}", fmt.bit_depth);
-                                continue;
-                            }
-                        } as usize;
-                        let frame_size = bytes_per_sample * fmt.channels as usize;
-
-                        if chunk.data.len() % frame_size != 0 {
-                            error!(
-                                "BAD FRAME: {} bytes not multiple of frame size {} ({}-bit, {}ch)",
-                                chunk.data.len(), frame_size, fmt.bit_depth, fmt.channels
-                            );
-                            continue; // Don't decode garbage
-                        }
-
-                        // One-time endianness setup on first chunk
-                        // Per spec: macOS and most systems use Little-Endian PCM
-                        // Only use Big-Endian if explicitly signaled by server
-                        if endian_locked.is_none() {
-                            // Default to Little-Endian (standard for macOS/Windows/Linux)
-                            let endian = PcmEndian::Little;
-                            endian_locked = Some(endian);
-                            decoder = Some(Box::new(PcmDecoder::with_endian(fmt.bit_depth, endian)));
-                            debug!("Using Little-Endian PCM (standard for modern systems)");
-                        }
-                    }
-
-                    if let (Some(ref dec), Some(ref fmt)) = (&decoder, &audio_format) {
-                        match dec.decode(&chunk.data) {
-                            Ok(samples) => {
-                                // Calculate chunk duration in microseconds
-                                // samples.len() includes all channels
-                                let frames = samples.len() / fmt.channels as usize;
-                                let duration_micros = (frames as u64 * 1_000_000) / fmt.sample_rate as u64;
-                                // Track buffered duration
-                                buffered_duration_us += duration_micros;
-
-                                // Check if we've buffered enough to start playback
-                                if !playback_started && buffered_duration_us >= start_buffer_ms * 1000 {
-                                    playback_started = true;
-                                    debug!(
-                                        "Prebuffering complete ({:.1}ms buffered), starting playback!",
-                                        buffered_duration_us as f64 / 1000.0
-                                    );
-                                }
-
-                                if !player_initialized {
-                                    let _ = player_tx.send(PlayerCommand::Init(
-                                        fmt.clone(),
-                                        Arc::clone(&clock_sync),
-                                    ));
-                                    player_initialized = true;
-                                    player_ever_initialized = true;
-                                }
-
-                                let buffer = AudioBuffer {
-                                    timestamp: chunk.timestamp,
-                                    samples,
-                                    format: fmt.clone(),
-                                };
-                                let _ = player_tx.send(PlayerCommand::Enqueue(buffer));
-                            }
-                            Err(e) => {
-                                error!("Decode error: {}", e);
-                            }
-                        }
-                    }
-                }
-                else => {
-                    // Both channels closed: the connection dropped, so
-                    // leave the inner loop to reconnect.
-                    debug!("Message and audio channels closed; reconnecting");
-                    break;
-                }
-            }
-        }
+        let controls = session.controls().borrow().clone();
+        volume = controls.volume;
+        muted = controls.muted;
+        session.shutdown().await;
 
         // Reset the backoff only if the connection stayed up long enough to
         // be considered stable, so a brief blip reconnects quickly while a
@@ -791,11 +551,8 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
         }
         warn!(
             "Sendspin connection to {} closed; reconnecting in {:?}",
-            server, backoff
+            cfg.server, backoff
         );
-        if player_ever_initialized {
-            let _ = player_tx.send(PlayerCommand::Stop);
-        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(max_backoff);
     }
@@ -853,6 +610,10 @@ impl Module for UbiHomePlatform {
         let sample_rate = self.sendspin_config.sample_rate.unwrap_or(48000);
         let buffer_size = self.sendspin_config.buffer_size;
         let start_buffer_ms = self.sendspin_config.start_buffer_ms.unwrap_or(500);
+        let output_retry_interval = self
+            .sendspin_config
+            .output_retry_interval
+            .unwrap_or(DEFAULT_OUTPUT_RETRY_INTERVAL);
         let codecs = resolve_codecs(self.sendspin_config.codecs.as_deref());
 
         let media_players: Vec<(String, SendspinMediaPlayerConfig)> = self
@@ -923,6 +684,7 @@ impl Module for UbiHomePlatform {
                     sample_rate,
                     buffer_size,
                     start_buffer_ms,
+                    output_retry_interval,
                     codecs: codecs.clone(),
                     server: server.clone(),
                 };
@@ -1195,6 +957,22 @@ media_player:
             module.is_err(),
             "Sendspin module should reject an unknown media_player field"
         );
+    }
+
+    #[test]
+    fn test_output_retry_interval_parsing() {
+        let parse = |options: &str| {
+            let config = format!("ubihome:\n  name: Test\nsendspin:\n{options}");
+            UbiHomePlatform::new(&config, "config.yml")
+                .map(|module| module.sendspin_config.output_retry_interval)
+        };
+        assert_eq!(
+            parse("  output_retry_interval: 30s\n"),
+            Ok(Some(Duration::from_secs(30)))
+        );
+        assert_eq!(parse("  bit_depth: 16\n"), Ok(None));
+        assert!(parse("  output_retry_interval: soon\n").is_err());
+        assert!(parse("  output_retry_interval: 0s\n").is_err());
     }
 
     #[test]

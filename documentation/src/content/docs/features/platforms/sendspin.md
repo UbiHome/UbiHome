@@ -29,6 +29,9 @@ sendspin:
   # buffer_size:
   # Optional: Milliseconds of audio to pre-buffer before starting playback (default: 500)
   # start_buffer_ms: 500
+  # Optional: How often to retry opening the audio output while it is unavailable,
+  # e.g. because the audio server restarts (default: 5s)
+  # output_retry_interval: 5s
 
 media_player:
   - platform: sendspin
@@ -53,6 +56,7 @@ To find the device name enable debug logging for UbiHome and look for the line `
 - Play/pause/stop, with triggers for custom automations
 - Volume control, with a trigger on volume change
 - PCM, Opus and FLAC audio
+- Playback resumes by itself after the audio server or output device was unavailable
 
 ### Supported audio backends
 
