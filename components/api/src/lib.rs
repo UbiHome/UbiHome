@@ -3,7 +3,9 @@ use esphome_native_api::hash::hash_fnv1;
 use esphome_native_api::parser::ProtoMessage;
 use esphome_native_api::proto::BinarySensorStateResponse;
 use esphome_native_api::proto::BluetoothLeAdvertisementResponse;
+use esphome_native_api::proto::BluetoothProxyCapabilities;
 use esphome_native_api::proto::BluetoothServiceData;
+use esphome_native_api::proto::DeviceCapabilitiesResponse;
 use esphome_native_api::proto::EntityCategory;
 use esphome_native_api::proto::LightStateResponse;
 use esphome_native_api::proto::ListEntitiesBinarySensorResponse;
@@ -28,6 +30,15 @@ use log::error;
 use log::info;
 use log::warn;
 use serde::{Deserialize, Deserializer};
+use ubihome_core::configuration::base::EntityCategory as UbiEntityCategory;
+
+fn entity_category_from(category: Option<UbiEntityCategory>) -> i32 {
+    match category {
+        Some(UbiEntityCategory::Diagnostic) => EntityCategory::Diagnostic as i32,
+        Some(UbiEntityCategory::Config) => EntityCategory::Config as i32,
+        None => EntityCategory::None as i32,
+    }
+}
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::ParseIntError;
@@ -220,7 +231,9 @@ impl Module for UbiHomePlatform {
                                     icon: switch_entity.icon.unwrap_or_default(),
                                     device_class: switch_entity.device_class.unwrap_or_default(),
                                     disabled_by_default: false,
-                                    entity_category: EntityCategory::None as i32,
+                                    entity_category: entity_category_from(
+                                        switch_entity.entity_category,
+                                    ),
                                     assumed_state: switch_entity.assumed_state,
                                 },
                             );
@@ -238,7 +251,7 @@ impl Module for UbiHomePlatform {
                                     icon: button.icon.unwrap_or_default(),
                                     device_class: "".to_string(),
                                     disabled_by_default: false,
-                                    entity_category: EntityCategory::None as i32,
+                                    entity_category: entity_category_from(button.entity_category),
                                 },
                             );
                             api_components_by_key.insert(key, component_button);
@@ -264,7 +277,7 @@ impl Module for UbiHomePlatform {
                                     legacy_last_reset_type: SensorLastResetType::LastResetNone
                                         as i32,
                                     disabled_by_default: false,
-                                    entity_category: EntityCategory::None as i32,
+                                    entity_category: entity_category_from(sensor.entity_category),
                                 },
                             );
                             api_components_by_key.insert(key, component_sensor);
@@ -285,7 +298,9 @@ impl Module for UbiHomePlatform {
                                             .unwrap_or("".to_string()),
                                         is_status_binary_sensor: false,
                                         disabled_by_default: false,
-                                        entity_category: EntityCategory::None as i32,
+                                        entity_category: entity_category_from(
+                                            binary_sensor.entity_category,
+                                        ),
                                     },
                                 );
                             api_components_by_key.insert(key, component_binary_sensor);
@@ -302,7 +317,7 @@ impl Module for UbiHomePlatform {
                                     device_id: 0,
                                     icon: light.icon.unwrap_or_default(),
                                     disabled_by_default: false,
-                                    entity_category: EntityCategory::None as i32,
+                                    entity_category: entity_category_from(light.entity_category),
                                     supported_color_modes: vec![],
                                     min_mireds: 153.0,
                                     max_mireds: 500.0,
@@ -329,7 +344,7 @@ impl Module for UbiHomePlatform {
                                     max_value: number.max_value,
                                     step: number.step,
                                     disabled_by_default: false,
-                                    entity_category: EntityCategory::None as i32,
+                                    entity_category: entity_category_from(number.entity_category),
                                     unit_of_measurement: number
                                         .unit_of_measurement
                                         .unwrap_or_default(),
@@ -351,7 +366,9 @@ impl Module for UbiHomePlatform {
                                         device_id: 0,
                                         icon: text_sensor.icon.unwrap_or_default(),
                                         disabled_by_default: false,
-                                        entity_category: EntityCategory::None as i32,
+                                        entity_category: entity_category_from(
+                                            text_sensor.entity_category,
+                                        ),
                                         device_class: text_sensor.device_class.unwrap_or_default(),
                                     },
                                 );
@@ -438,6 +455,7 @@ impl Module for UbiHomePlatform {
                                                 key: *key,
                                                 device_id: 0,
                                                 state,
+                                                missing_state: false,
                                             })
                                         })
                                     }
@@ -558,6 +576,28 @@ impl Module for UbiHomePlatform {
                                         .await
                                         .unwrap();
                                     }
+                                    ProtoMessage::DeviceCapabilitiesRequest(request) => {
+                                        debug!("DeviceCapabilitiesRequest: {:?}", request);
+                                        // Clients wait for this response before subscribing
+                                        // to states, so it must always be answered.
+                                        // Mirrors the feature flags sent in DeviceInfoResponse.
+                                        let response_message = DeviceCapabilitiesResponse {
+                                            bluetooth_proxy: Some(BluetoothProxyCapabilities {
+                                                feature_flags: 1,
+                                                mac_address: String::new(),
+                                            }),
+                                            ..Default::default()
+                                        };
+                                        if tx
+                                            .send(ProtoMessage::DeviceCapabilitiesResponse(
+                                                response_message,
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
                                     ProtoMessage::SubscribeLogsRequest(request) => {
                                         debug!("SubscribeLogsRequest: {:?}", request);
                                         let response_message = SubscribeLogsResponse {
@@ -635,6 +675,7 @@ impl Module for UbiHomePlatform {
                                                             key: *key,
                                                             device_id: 0,
                                                             state,
+                                                            missing_state: false,
                                                         },
                                                     )
                                                 }
