@@ -6,9 +6,7 @@ edition = "2021"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4.5.21", features = ["derive", "env"] }
-rust-embed = "6.8"
 log = "0.4"
-rumqttc = "0.24.0"
 serde = { version = "1.0", features = ["derive"] }
 ubihome-api = { path = "components/api" }
 ubihome-bluetooth_proxy = { path = "components/bluetooth_proxy" }
@@ -24,7 +22,7 @@ ubihome-sendspin = { path = "components/sendspin" }
 ubihome-shell = { path = "components/shell" }
 ubihome-status = { path = "components/status" }
 ubihome-web_server = { path = "components/web_server" }
-inquire = "0.7.5"
+inquire = "0.9.5"
 shell_exec = "0.2.0"
 flexi_logger = "0.29.8"
 directories = "6.0.0"
@@ -36,7 +34,7 @@ reqwest = { version = "0.12.15", features = [
 ], default-features = false }
 self-replace = "1.5.0"
 current_platform = "0.2.0"
-indicatif = "0.17.8"
+indicatif = "0.18.6"
 futures-util = "0.3.31"
 serde-saphyr = { version = "0.0.23", features = ["garde", "miette"] }
 garde = { version = "0.22.1", features = ["serde", "regex"] }
@@ -63,7 +61,7 @@ lto = true
 
 
 [target.'cfg(windows)'.dependencies]
-windows-service = "0.5"
+windows-service = "0.8"
 windows-sys = "0.59"
 
 [workspace]

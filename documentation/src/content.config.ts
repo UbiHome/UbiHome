@@ -8,7 +8,10 @@ export const collections = {
 	docs: defineCollection({
 		loader: docsLoader(),
 		schema: docsSchema({
-			extend: starlightTagsExtension.and(pageSiteGraphSchema),
+			// Starlight only merges plain object schemas, so no `.and()` here.
+			extend: starlightTagsExtension.extend(
+				pageSiteGraphSchema.omit({ title: true, tags: true }).shape,
+			),
 		}),
 	}),
 };
