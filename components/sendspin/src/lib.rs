@@ -258,15 +258,19 @@ impl Output<'_> {
     ///
     /// The device is resolved on every call, so devices that appeared after
     /// startup (e.g. Bluetooth) are used.
-    fn open(&mut self, session: &mut PlayerSession, format: &AudioFormat) {
+    async fn open(&mut self, session: &mut PlayerSession, format: &AudioFormat) {
         // Release the previous device first, it may be exclusive.
-        self.close(session);
+        self.close(session).await;
         self.last_attempt = Some(Instant::now());
 
+        let output_id = self.cfg.output_id.clone();
+        let buffer_size = self.cfg.buffer_size;
+        let format = format.clone();
+        let clock_sync = Arc::clone(&self.clock_sync);
         let controls = session.controls().borrow().clone();
         // Talking to the audio server blocks.
-        let result = tokio::task::block_in_place(|| {
-            let device = resolve_output_device(self.cfg.output_id.as_deref());
+        let result = tokio::task::spawn_blocking(move || {
+            let device = resolve_output_device(output_id.as_deref());
             match &device {
                 Some(d) => info!(
                     "Using device: {}",
@@ -274,17 +278,16 @@ impl Output<'_> {
                 ),
                 None => info!("No output device resolved; falling back to system default"),
             }
-            SyncedPlayer::new(
-                format.clone(),
-                Arc::clone(&self.clock_sync),
-                SyncedPlayerConfig {
-                    device,
-                    volume: controls.volume,
-                    muted: controls.muted,
-                    buffer_size: self.cfg.buffer_size,
-                },
-            )
-        });
+            let config = SyncedPlayerConfig {
+                device,
+                volume: controls.volume,
+                muted: controls.muted,
+                buffer_size,
+            };
+            SyncedPlayer::new(format, clock_sync, config).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
         let error = match result {
             Ok(player) => match session.install(player.control()) {
                 Ok(()) => {
@@ -294,7 +297,7 @@ impl Output<'_> {
                 }
                 Err(e) => e.to_string(),
             },
-            Err(e) => e.to_string(),
+            Err(e) => e,
         };
         error!(
             "Failed to open audio output, retrying in {:?}: {}",
@@ -303,11 +306,11 @@ impl Output<'_> {
     }
 
     /// Releases the audio device, so that an idle player does not block it.
-    fn close(&mut self, session: &mut PlayerSession) {
+    async fn close(&mut self, session: &mut PlayerSession) {
         if let Some(player) = self.player.take() {
             // Fails if the output is already lost, which is why it is closed.
             let _ = session.release_output();
-            tokio::task::block_in_place(|| drop(player));
+            let _ = tokio::task::spawn_blocking(move || drop(player)).await;
             debug!("Audio output stopped, device released");
         }
     }
@@ -358,14 +361,14 @@ async fn play(
                                     && player.format().channels == config.channels
                             });
                             if !reusable {
-                                output.open(session, new_decoder.format());
+                                output.open(session, new_decoder.format()).await;
                             }
                             decoder = Some(new_decoder);
                         }
                         Err(e) => {
                             error!("Unsupported stream: {}", e);
                             decoder = None;
-                            output.close(session);
+                            output.close(session).await;
                         }
                     }
                 }
@@ -394,17 +397,17 @@ async fn play(
                 Some(PlayerEvent::End) => {
                     debug!("Stream ended");
                     decoder = None;
-                    output.close(session);
+                    output.close(session).await;
                 }
                 Some(PlayerEvent::OutputLost(e)) => {
                     warn!("Audio output lost: {}", e);
-                    output.close(session);
+                    output.close(session).await;
                 }
                 None => break,
             },
             _ = tokio::time::sleep_until(retry_at), if retry_output => {
                 if let Some(decoder) = &decoder {
-                    output.open(session, decoder.format());
+                    output.open(session, decoder.format()).await;
                 }
             }
             Ok(()) = controls.changed() => {
@@ -429,7 +432,7 @@ async fn play(
             report(cfg, changed_tx, Some(playing), None, None);
         }
     }
-    output.close(session);
+    output.close(session).await;
 }
 
 /// Reports a state change of the media player to the rest of UbiHome.
@@ -457,7 +460,11 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
     // the `Devices:` log lines. Only when debug logging is enabled, since the
     // authoritative selection happens per playback.
     if log::log_enabled!(log::Level::Debug) {
-        tokio::task::block_in_place(|| resolve_output_device(cfg.output_id.as_deref()));
+        let output_id = cfg.output_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            resolve_output_device(output_id.as_deref());
+        })
+        .await;
     }
 
     info!(
