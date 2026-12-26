@@ -27,8 +27,10 @@ sendspin:
   # sample_rate: 48000
   # Optional: ALSA buffer size in frames, shared by every player (default: system default)
   # buffer_size:
-  # Optional: Milliseconds of audio to pre-buffer before starting playback (default: 500)
-  # start_buffer_ms: 500
+  # Optional: Milliseconds of audio (0-30000) the server sends ahead before playback starts and
+  # keeps buffered (at most 5000 during playback). Increase it if playback stutters on weak Wi-Fi;
+  # live streams are delayed by it (default: 1000)
+  # start_buffer_ms: 1000
   # Optional: How often to retry opening the audio output while it is unavailable,
   # e.g. because the audio server restarts (default: 5s)
   # output_retry_interval: 5s

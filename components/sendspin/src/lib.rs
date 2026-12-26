@@ -107,8 +107,10 @@ pub struct SendspinConfig {
     /// to prevent buffer underruns ("Broken pipe" errors). At 48 kHz stereo,
     /// 4096 frames ≈ 85 ms. Default: system default (typically 512-1024 frames).
     pub buffer_size: Option<u32>,
-    /// Milliseconds of audio to pre-buffer before starting playback. Default: 500.
-    pub start_buffer_ms: Option<u64>,
+    /// Milliseconds of audio the server should send ahead before playback
+    /// starts, and keep buffered during playback. Default: 1000.
+    #[garde(range(max = 30_000))]
+    pub start_buffer_ms: Option<u32>,
     /// How long to wait between attempts to open the audio output while it is
     /// unavailable (e.g. the audio server restarts). Default: 5s.
     #[serde(
@@ -149,6 +151,9 @@ fn validate_not_zero<C>(duration: &Option<Duration>, _context: &C) -> garde::Res
     }
     Ok(())
 }
+
+/// Largest ongoing buffer the Sendspin protocol lets a player request.
+const MAX_MIN_BUFFER_MS: u32 = 5_000;
 
 const DEFAULT_OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -216,7 +221,7 @@ struct PlayerRuntimeConfig {
     bit_depth: u8,
     sample_rate: u32,
     buffer_size: Option<u32>,
-    start_buffer_ms: u64,
+    start_buffer_ms: u32,
     output_retry_interval: Duration,
     codecs: Vec<SendspinCodec>,
     server: String,
@@ -496,13 +501,14 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
                 buffer_capacity: 50 * 1024 * 1024, // 50 MB
                 supported_commands: vec!["volume".to_string(), "mute".to_string()],
             })
+            // Playback is scheduled by the server, so it has to do the buffering.
             .initial_player_state(PlayerState {
                 volume: Some(volume),
                 muted: Some(muted),
                 static_delay_ms: Some(0),
                 supported_commands: None,
-                min_buffer_ms: None,
-                required_lead_time_ms: None,
+                min_buffer_ms: Some(cfg.start_buffer_ms.min(MAX_MIN_BUFFER_MS)),
+                required_lead_time_ms: Some(cfg.start_buffer_ms),
             })
             .build();
 
@@ -602,7 +608,7 @@ impl Module for UbiHomePlatform {
         let bit_depth = self.sendspin_config.bit_depth.unwrap_or(16);
         let sample_rate = self.sendspin_config.sample_rate.unwrap_or(48000);
         let buffer_size = self.sendspin_config.buffer_size;
-        let start_buffer_ms = self.sendspin_config.start_buffer_ms.unwrap_or(500);
+        let start_buffer_ms = self.sendspin_config.start_buffer_ms.unwrap_or(1000);
         let output_retry_interval = self
             .sendspin_config
             .output_retry_interval
@@ -950,6 +956,17 @@ media_player:
             module.is_err(),
             "Sendspin module should reject an unknown media_player field"
         );
+    }
+
+    #[test]
+    fn test_start_buffer_range() {
+        let parse = |value: &str| {
+            let config = format!("ubihome:\n  name: Test\nsendspin:\n  start_buffer_ms: {value}\n");
+            UbiHomePlatform::new(&config, "config.yml")
+                .map(|module| module.sendspin_config.start_buffer_ms)
+        };
+        assert_eq!(parse("3000"), Ok(Some(3000)));
+        assert!(parse("30001").is_err());
     }
 
     #[test]
