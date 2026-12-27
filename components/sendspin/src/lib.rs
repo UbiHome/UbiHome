@@ -107,8 +107,6 @@ pub struct SendspinConfig {
     /// to prevent buffer underruns ("Broken pipe" errors). At 48 kHz stereo,
     /// 4096 frames ≈ 85 ms. Default: system default (typically 512-1024 frames).
     pub buffer_size: Option<u32>,
-    /// Milliseconds of audio to pre-buffer before starting playback. Default: 500.
-    pub start_buffer_ms: Option<u64>,
     /// How long to wait between attempts to open the audio output while it is
     /// unavailable (e.g. the audio server restarts). Default: 5s.
     #[serde(
@@ -216,7 +214,6 @@ struct PlayerRuntimeConfig {
     bit_depth: u8,
     sample_rate: u32,
     buffer_size: Option<u32>,
-    start_buffer_ms: u64,
     output_retry_interval: Duration,
     codecs: Vec<SendspinCodec>,
     server: String,
@@ -468,13 +465,12 @@ async fn run_player(cfg: PlayerRuntimeConfig, changed_tx: Sender<ChangedMessage>
     }
 
     info!(
-        "Player config: codecs=[{}], start_buffer={}ms",
+        "Player config: codecs=[{}]",
         cfg.codecs
             .iter()
             .map(|c| c.as_str())
             .collect::<Vec<_>>()
-            .join(", "),
-        cfg.start_buffer_ms
+            .join(", ")
     );
 
     // Reconnect loop: a Sendspin connection can drop silently (server
@@ -609,7 +605,6 @@ impl Module for UbiHomePlatform {
         let bit_depth = self.sendspin_config.bit_depth.unwrap_or(16);
         let sample_rate = self.sendspin_config.sample_rate.unwrap_or(48000);
         let buffer_size = self.sendspin_config.buffer_size;
-        let start_buffer_ms = self.sendspin_config.start_buffer_ms.unwrap_or(500);
         let output_retry_interval = self
             .sendspin_config
             .output_retry_interval
@@ -683,7 +678,6 @@ impl Module for UbiHomePlatform {
                     bit_depth,
                     sample_rate,
                     buffer_size,
-                    start_buffer_ms,
                     output_retry_interval,
                     codecs: codecs.clone(),
                     server: server.clone(),
