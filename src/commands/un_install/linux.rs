@@ -3,6 +3,9 @@ use shell_exec::{Execution, Shell};
 use std::str;
 use std::{env, fs};
 use std::{path::Path, time::Duration};
+use tokio::process::Command;
+
+use super::RestartOutcome;
 
 fn service_file() -> String {
     use crate::constants::SERVICE_NAME;
@@ -129,4 +132,105 @@ pub async fn uninstall(location: &str) {
     fs::remove_dir(location).unwrap();
 
     println!("Successfully uninstalled UbiHome.");
+}
+
+/// Restarts the systemd service if it is running from `exe_path`. A stopped service stays stopped.
+pub async fn restart(exe_path: &Path) -> Result<RestartOutcome, String> {
+    let service_file = service_file();
+
+    let output = match Command::new("systemctl")
+        .args(["show", "--property=ActiveState,ExecStart", &service_file])
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        // No systemd on this machine, so there is no service either.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RestartOutcome::NotRunning)
+        }
+        Err(e) => return Err(format!("failed to run systemctl: {}", e)),
+    };
+    if !output.status.success() {
+        // e.g. inside a container: systemctl exists, but systemd is not running.
+        debug!(
+            "systemctl show failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return Ok(RestartOutcome::NotRunning);
+    }
+    if !runs_executable(&String::from_utf8_lossy(&output.stdout), exe_path) {
+        return Ok(RestartOutcome::NotRunning);
+    }
+
+    // stdio is inherited so systemctl can ask for authentication when not run as root.
+    let status = Command::new("systemctl")
+        .args(["restart", &service_file])
+        .status()
+        .await
+        .map_err(|e| format!("failed to run systemctl: {}", e))?;
+    if status.success() {
+        Ok(RestartOutcome::Restarted)
+    } else {
+        Err(format!(
+            "`systemctl restart {}` failed ({})",
+            service_file, status
+        ))
+    }
+}
+
+/// Checks the output of `systemctl show` for a running service that starts `exe_path`.
+fn runs_executable(properties: &str, exe_path: &Path) -> bool {
+    let property = |name: &str| {
+        properties
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+
+    // "activating" includes a service waiting for its automatic restart after a crash.
+    let running = matches!(
+        property("ActiveState"),
+        Some("active" | "activating" | "reloading")
+    );
+    // ExecStart={ path=/usr/bin/ubihome/ubihome ; argv[]=/usr/bin/ubihome/ubihome run ; ... }
+    let service_exe = property("ExecStart")
+        .and_then(|value| value.strip_prefix("{ path="))
+        .and_then(|value| value.split(" ; ").next())
+        .map(Path::new);
+
+    // The service may point at the executable through a symlink.
+    running
+        && service_exe.is_some_and(|path| {
+            path == exe_path || path.canonicalize().is_ok_and(|path| path == exe_path)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn properties(state: &str) -> String {
+        format!(
+            "ExecStart={{ path=/usr/bin/ubihome/ubihome ; argv[]=/usr/bin/ubihome/ubihome run ; ignore_errors=no ; pid=0 }}\nActiveState={}\n",
+            state
+        )
+    }
+
+    #[test]
+    fn matches_running_service_of_executable() {
+        let exe = Path::new("/usr/bin/ubihome/ubihome");
+        assert!(runs_executable(&properties("active"), exe));
+        assert!(runs_executable(&properties("activating"), exe));
+    }
+
+    #[test]
+    fn ignores_stopped_missing_and_unrelated_services() {
+        let exe = Path::new("/usr/bin/ubihome/ubihome");
+        assert!(!runs_executable(&properties("inactive"), exe));
+        assert!(!runs_executable(&properties("failed"), exe));
+        assert!(!runs_executable("ActiveState=inactive\n", exe));
+        assert!(!runs_executable(
+            &properties("active"),
+            Path::new("/home/pi/ubihome")
+        ));
+    }
 }

@@ -68,7 +68,7 @@ If `location` is omitted, you're prompted for it interactively (defaults to `/us
 
 ## `update`
 
-Downloads and installs a newer UbiHome executable, replacing the one currently running. See [Updating](/commands/update/) for the full picture, including pre-releases and installing an unreleased pull request build.
+Downloads and installs a newer UbiHome executable, replacing the one currently running, and restarts the service. See [Updating](/commands/update/) for the full picture, including pre-releases and installing an unreleased pull request build.
 
 ```bash
 ubihome update

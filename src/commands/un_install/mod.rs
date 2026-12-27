@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use inquire::Text;
 use tokio::runtime::Runtime;
 
@@ -49,4 +51,19 @@ pub fn uninstall(user_specified_location: Option<String>) {
         #[cfg(target_os = "windows")]
         windows::uninstall(&location).await.unwrap();
     });
+}
+
+pub enum RestartOutcome {
+    Restarted,
+    /// There is no running service that uses the given executable.
+    NotRunning,
+}
+
+/// Restarts the installed service if it is running from `exe_path`.
+pub async fn restart_service(exe_path: &Path) -> Result<RestartOutcome, String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return linux::restart(exe_path).await;
+
+    #[cfg(target_os = "windows")]
+    return windows::restart(exe_path).map_err(|e| e.to_string());
 }

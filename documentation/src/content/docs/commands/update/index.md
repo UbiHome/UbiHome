@@ -18,6 +18,7 @@ This:
 3. Prints the changelog for every release between your current version and that one.
 4. Asks you to confirm before overwriting the current executable.
 5. Downloads the build matching your current platform and replaces the running executable with it.
+6. Restarts the UbiHome service so the new version is used right away (see [Restarting the service](#restarting-the-service)).
 
 If you're already on the latest version, it prints `Already up to date!` and exits without prompting.
 
@@ -27,6 +28,16 @@ By default, only normal releases (tagged `vX.Y.Z`) are considered. To also updat
 
 ```bash
 ubihome update --include-pre-release
+```
+
+### Restarting the service
+
+After a successful update, the [installed service](/commands/#install) is restarted if it is running from the updated executable. A stopped service stays stopped, and an instance you started manually with `ubihome run` has to be restarted by hand.
+
+To update without restarting (also works for `update pr`):
+
+```bash
+ubihome update --restart=false
 ```
 
 ## Updating to a pull request preview build
