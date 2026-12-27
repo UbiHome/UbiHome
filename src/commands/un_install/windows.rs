@@ -15,8 +15,9 @@ use windows_service::{
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
-use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+use windows_sys::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST};
 
+use super::RestartOutcome;
 use crate::constants;
 
 /// Connects to the SCM and opens the UbiHome service, requesting the access rights needed
@@ -198,4 +199,51 @@ pub async fn uninstall(location: &str) -> Result<(), Box<dyn std::error::Error>>
     println!("Successfully uninstalled UbiHome.");
 
     Ok(())
+}
+
+/// Restarts the Windows service if it is running from `exe_path`. A stopped service stays stopped.
+pub fn restart(exe_path: &Path) -> Result<RestartOutcome, Box<dyn std::error::Error>> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let has_code = |e: &windows_service::Error, code: u32| matches!(e, windows_service::Error::Winapi(e) if e.raw_os_error() == Some(code as i32));
+
+    let service = match manager.open_service(
+        constants::SERVICE_NAME,
+        ServiceAccess::QUERY_CONFIG
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::START
+            | ServiceAccess::STOP,
+    ) {
+        Ok(service) => service,
+        Err(e) if has_code(&e, ERROR_SERVICE_DOES_NOT_EXIST) => {
+            return Ok(RestartOutcome::NotRunning)
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    // The configured path is the whole command line: "C:\...\ubihome.exe" run --as-windows-service
+    let command_line = service.query_config()?.executable_path;
+    let runs_executable = command_line
+        .to_string_lossy()
+        .trim_start_matches('"')
+        .to_lowercase()
+        .starts_with(&exe_path.to_string_lossy().to_lowercase());
+    if !runs_executable || service.query_status()?.current_state == ServiceState::Stopped {
+        return Ok(RestartOutcome::NotRunning);
+    }
+
+    service.stop()?;
+    let start = Instant::now();
+    while service.query_status()?.current_state != ServiceState::Stopped {
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err("timed out waiting for the service to stop".into());
+        }
+        sleep(Duration::from_millis(250));
+    }
+
+    match service.start::<&OsStr>(&[]) {
+        Ok(()) => Ok(RestartOutcome::Restarted),
+        // The configured failure actions may already have started it again.
+        Err(e) if has_code(&e, ERROR_SERVICE_ALREADY_RUNNING) => Ok(RestartOutcome::Restarted),
+        Err(e) => Err(e.into()),
+    }
 }

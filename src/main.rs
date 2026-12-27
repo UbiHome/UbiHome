@@ -143,6 +143,15 @@ fn cli() -> Command {
                         .action(clap::ArgAction::SetTrue)
                         .num_args(0),
                 )
+                .arg(
+                    Arg::new("restart")
+                        .long("restart")
+                        .help("Restart the UbiHome service after a successful update.")
+                        .value_name("BOOL")
+                        .value_parser(clap::value_parser!(bool))
+                        .default_value("true")
+                        .global(true),
+                )
                 .subcommand(
                     Command::new("pr")
                         .about("Update to the latest development build published for a pull request.")
@@ -242,19 +251,20 @@ fn main() {
                         logger_builder = logger_builder.duplicate_to_stdout(Duplicate::Trace);
                         logger_builder.start().unwrap();
                     }
+                    let restart = *sub_matches.get_one::<bool>("restart").unwrap();
                     match sub_matches.subcommand() {
                         Some(("pr", pr_matches)) => {
                             let pr_number = *pr_matches.get_one::<u32>("pr_number").unwrap();
                             let github_token =
                                 pr_matches.get_one::<String>("token").unwrap().clone();
-                            update_pr(pr_number, github_token).unwrap();
+                            update_pr(pr_number, github_token, restart).unwrap();
                         }
                         _ => {
                             let include_pre_release = sub_matches
                                 .get_one::<bool>("include_pre_release")
                                 .copied()
                                 .unwrap_or(false);
-                            update(include_pre_release).unwrap();
+                            update(include_pre_release, restart).unwrap();
                         }
                     }
                 }
@@ -306,4 +316,47 @@ fn main() {
         }
         Err(err) => err.exit(),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli;
+
+    fn parse_restart(args: &[&str]) -> bool {
+        let matches = cli().try_get_matches_from(args).unwrap();
+        let (_, update) = matches.subcommand().unwrap();
+        *update.get_one::<bool>("restart").unwrap()
+    }
+
+    #[test]
+    fn update_restarts_by_default() {
+        assert!(parse_restart(&["ubihome", "update"]));
+        assert!(parse_restart(&[
+            "ubihome", "update", "pr", "1", "--token", "t"
+        ]));
+    }
+
+    #[test]
+    fn update_restart_can_be_disabled() {
+        assert!(!parse_restart(&["ubihome", "update", "--restart=false"]));
+        assert!(!parse_restart(&["ubihome", "update", "--restart", "false"]));
+        assert!(!parse_restart(&[
+            "ubihome",
+            "update",
+            "--restart=false",
+            "pr",
+            "1",
+            "--token",
+            "t"
+        ]));
+        assert!(!parse_restart(&[
+            "ubihome",
+            "update",
+            "pr",
+            "1",
+            "--token",
+            "t",
+            "--restart=false"
+        ]));
+    }
 }

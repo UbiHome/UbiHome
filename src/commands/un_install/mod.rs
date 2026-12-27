@@ -1,8 +1,12 @@
+use std::path::Path;
+
 use inquire::Text;
 use tokio::runtime::Runtime;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
+#[cfg(target_os = "linux")]
+mod systemd;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -49,4 +53,27 @@ pub fn uninstall(user_specified_location: Option<String>) {
         #[cfg(target_os = "windows")]
         windows::uninstall(&location).await.unwrap();
     });
+}
+
+pub enum RestartOutcome {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Restarted,
+    /// There is no running service that uses the given executable.
+    NotRunning,
+}
+
+/// Restarts the installed service if it is running from `exe_path`.
+pub async fn restart_installed_service(exe_path: &Path) -> Result<RestartOutcome, String> {
+    #[cfg(target_os = "linux")]
+    return systemd::restart(exe_path).await.map_err(|e| e.to_string());
+
+    #[cfg(target_os = "windows")]
+    return windows::restart(exe_path).map_err(|e| e.to_string());
+
+    // There is no service integration on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = exe_path;
+        Ok(RestartOutcome::NotRunning)
+    }
 }

@@ -1,9 +1,15 @@
-use std::{cmp::min, env};
+use std::{
+    cmp::min,
+    env,
+    path::{Path, PathBuf},
+};
 
 use inquire::Confirm;
 use reqwest::header::{AUTHORIZATION, USER_AGENT};
 
 use tokio::runtime::Runtime;
+
+use super::un_install::{restart_installed_service, RestartOutcome};
 
 use current_platform::CURRENT_PLATFORM;
 use futures_util::StreamExt;
@@ -129,27 +135,54 @@ async fn download_bytes(
     Ok(body_data)
 }
 
-fn apply_update(body_data: Vec<u8>) -> Result<(), String> {
-    match env::current_exe() {
-        Ok(exe_path) => {
-            let mut new_exe_path = exe_path.clone();
-            new_exe_path.set_file_name(format!(
-                "new_{}",
-                new_exe_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            ));
-            std::fs::write(&new_exe_path, body_data).expect("Failed to create temporary file");
+/// Replaces the current executable and returns its path.
+fn apply_update(body_data: Vec<u8>) -> Result<PathBuf, String> {
+    // Resolved before the replacement: afterwards Linux reports "<path> (deleted)".
+    let exe_path =
+        env::current_exe().map_err(|e| format!("Failed to get current exe path: {}", e))?;
 
-            print!("Updating {}. ", exe_path.display());
-            self_replace::self_replace(&new_exe_path).unwrap();
-            std::fs::remove_file(&new_exe_path).unwrap();
-            println!("Updated!");
-        }
-        Err(e) => println!("failed to get current exe path: {e}"),
-    };
+    let mut new_exe_path = exe_path.clone();
+    new_exe_path.set_file_name(format!(
+        "new_{}",
+        new_exe_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    ));
+    std::fs::write(&new_exe_path, body_data).expect("Failed to create temporary file");
+
+    print!("Updating {}. ", exe_path.display());
+    self_replace::self_replace(&new_exe_path).unwrap();
+    std::fs::remove_file(&new_exe_path).unwrap();
+    println!("Updated!");
+    Ok(exe_path)
+}
+
+/// Installs the downloaded executable and, if requested, restarts the service running it.
+/// The update itself has succeeded by then, so a failed restart is only reported.
+async fn finish_update(body_data: Vec<u8>, restart: bool) -> Result<(), String> {
+    let exe_path = apply_update(body_data)?;
+    if restart {
+        restart_after_update(&exe_path).await;
+    } else {
+        println!("Restart UbiHome to use the new version.");
+    }
     Ok(())
+}
+
+async fn restart_after_update(exe_path: &Path) {
+    println!("Restarting the UbiHome service...");
+    match restart_installed_service(exe_path).await {
+        Ok(RestartOutcome::Restarted) => println!("UbiHome service restarted."),
+        Ok(RestartOutcome::NotRunning) => println!(
+            "No running UbiHome service uses {}. If UbiHome is running, restart it to use the new version.",
+            exe_path.display()
+        ),
+        Err(e) => eprintln!(
+            "UbiHome was updated, but the service could not be restarted: {}\nRestart it manually to use the new version.",
+            e
+        ),
+    }
 }
 
 fn confirm_update(prompt: &str, help_message: &str) -> Result<bool, String> {
@@ -182,7 +215,7 @@ fn confirm_update(prompt: &str, help_message: &str) -> Result<bool, String> {
     }
 }
 
-pub(crate) fn update(include_pre_release: bool) -> Result<(), String> {
+pub(crate) fn update(include_pre_release: bool, restart: bool) -> Result<(), String> {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         println!("Current version: {} ({})", VERSION_GIT_TAG, GIT_HASH);
@@ -231,7 +264,7 @@ pub(crate) fn update(include_pre_release: bool) -> Result<(), String> {
         );
 
         let body_data = download_bytes(client.get(download_url), &download_file_name).await?;
-        apply_update(body_data)
+        finish_update(body_data, restart).await
     })
 }
 
@@ -278,7 +311,7 @@ struct Artifact {
 /// Downloading workflow artifacts always requires an authenticated GitHub API request (even for
 /// public repositories), so a token with at least `repo` (or `actions:read` + `pull-requests:read`
 /// for fine-grained tokens) scope must be supplied.
-pub(crate) fn update_pr(pr_number: u32, github_token: String) -> Result<(), String> {
+pub(crate) fn update_pr(pr_number: u32, github_token: String, restart: bool) -> Result<(), String> {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         println!("Current version: {} ({})", VERSION_GIT_TAG, GIT_HASH);
@@ -376,7 +409,7 @@ pub(crate) fn update_pr(pr_number: u32, github_token: String) -> Result<(), Stri
             .header(AUTHORIZATION, &auth_header);
 
         let body_data = download_bytes(request, &download_file_name).await?;
-        apply_update(body_data)
+        finish_update(body_data, restart).await
     })
 }
 
