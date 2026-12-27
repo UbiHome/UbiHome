@@ -15,7 +15,6 @@ garde = { version = "0.22.1", features = ["serde"] }
 btleplug = { git = "https://github.com/DanielHabenicht/fork.btleplug", rev = "7e2df6f" }
 duration-str = "0.16.1"
 futures = "0.3.31"
-anyhow = "1.0.98"
 
 [target.'cfg(target_os="linux")'.dependencies]
 libdbus-sys = { version = "0.2.5", features = ["vendored"] }
