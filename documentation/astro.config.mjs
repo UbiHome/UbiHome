@@ -26,6 +26,8 @@ export default defineConfig({
 	site: "https://ubihome.github.io",
 	outDir: "./site",
 	prefetch: true,
+	// Keep spaces around inline elements (e.g. sidebar badges and tag counts)
+	compressHTML: true,
 	integrations: [
 		starlight({
 			title: "UbiHome",
