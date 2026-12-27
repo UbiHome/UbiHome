@@ -144,6 +144,10 @@ Remove the "{}:" entry from your configuration or install the cargo crate contai
     rt.block_on(async {
         let (internal_tx, modules_rx) = broadcast::channel::<PublishedMessage>(16);
         let (modules_tx, mut internal_rx) = broadcast::channel::<ChangedMessage>(16);
+        // Some platforms (e.g. sendspin, status) never listen for published
+        // messages. Keep one receiver so publishing also succeeds when only
+        // such platforms are configured.
+        let _keep_open = internal_tx.subscribe();
 
         // Supervise every long-running task (sensor/binary-sensor signal handlers,
         // the internal command router, and the platform modules) in one JoinSet so
